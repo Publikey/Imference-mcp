@@ -156,7 +156,53 @@ export interface MediaRow {
   Outputs?: Record<string, unknown>[];
   /** Tool requests: text output (e.g. describe), inlined. */
   Text?: string;
+  /** Generations: the model, the format and the caller's label, when recorded. */
+  Model?: string;
+  FormatCode?: string;
+  Label?: string;
   [key: string]: unknown;
+}
+
+/**
+ * Where a pending request stands, from the 404 body of GET /status. Every
+ * field is optional: an older API sends none.
+ */
+export interface PendingProgress {
+  /** "queued" | "running" */
+  state?: string;
+  /** Pending requests queued before this one on the same queue. */
+  queue_position?: number;
+  /** Estimated seconds left. */
+  eta_seconds?: number;
+  /** Suggested delay before the next probe. */
+  retry_after_seconds?: number;
+  elapsed_seconds?: number;
+  model?: string;
+  label?: string;
+}
+
+/** PendingProgress out of a 404 body, undefined when it says nothing. */
+export function parsePendingProgress(body: unknown): PendingProgress | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const b = body as Record<string, unknown>;
+  if (b.status !== "pending") return undefined;
+  const p: PendingProgress = {};
+  const n = (k: keyof PendingProgress) => {
+    const v = b[k];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) (p as Record<string, unknown>)[k] = v;
+  };
+  const t = (k: keyof PendingProgress) => {
+    const v = b[k];
+    if (typeof v === "string" && v) (p as Record<string, unknown>)[k] = v;
+  };
+  t("state");
+  n("queue_position");
+  n("eta_seconds");
+  n("retry_after_seconds");
+  n("elapsed_seconds");
+  t("model");
+  t("label");
+  return Object.keys(p).length ? p : undefined;
 }
 
 /** One output of a call in GET /history. url is absent once expired. */
@@ -170,13 +216,17 @@ export interface HistoryOutput {
   url?: string;
 }
 
-/** One call in GET /history. No prompt or parameter is ever recorded. */
+/** One call in GET /history. The prompt and the settings are never recorded. */
 export interface HistoryItem {
   request_id: string;
   created_at: string;
   rail: "credits" | "x402";
   kind: string;
   tool_id?: string;
+  /** Generations: the model and format, and the label the caller gave. */
+  model_code?: string;
+  format_code?: string;
+  label?: string;
   status: "pending" | "done" | "failed";
   error?: string;
   error_code?: string;
@@ -260,13 +310,17 @@ export interface GeneratePayload {
   duration_s?: number;
   /** Curated LoRAs (codes from GET /api/loras), at most MAX_LORAS. Same price. */
   loras?: LoraRequest[];
+  /** The caller's own name for this call, echoed by /status and /history. */
+  label?: string;
+  /** Idempotency key: the API returns the first request made with it. */
+  client_request_id?: string;
 }
 
 /** LoRAs per generation (mirrors the API's cap). */
 export const MAX_LORAS = 4;
 
 export type StatusResult =
-  | { state: "pending" }
+  | { state: "pending"; progress?: PendingProgress }
   | { state: "failed"; error: string; code?: string }
   | { state: "done"; media: MediaRow };
 
@@ -444,7 +498,7 @@ export class ImferenceClient {
     if (auth) {
       if (!this.config.apiKey) {
         throw new ImferenceError(
-          "IMFERENCE_API_KEY is not set. This tool requires an Imference key (it holds the credits). " +
+          "No Imference key found (IMFERENCE_API_KEY is not set). This tool requires an Imference key (it holds the credits). " +
             "Get credits at https://imference.com/payments (lost your key? https://imference.com/key)." +
             (this.missingKeyHint ? ` ${this.missingKeyHint}` : ""),
         );
@@ -537,14 +591,19 @@ export class ImferenceClient {
     return body.loras ?? [];
   }
 
-  async generate(payload: GeneratePayload): Promise<{ request_id: string; kind: string }> {
+  /**
+   * POST /generate. duplicate is true when payload.client_request_id was
+   * already used: request_id is then the earlier request, nothing was charged.
+   */
+  async generate(payload: GeneratePayload): Promise<{ request_id: string; kind: string; duplicate?: boolean }> {
     const res = await fetch(this.url("/generate"), {
       method: "POST",
       headers: this.headers(true),
       body: JSON.stringify(payload),
     });
     if (!res.ok) throw new ImferenceError(await this.parseError(res), res.status);
-    return (await res.json()) as { request_id: string; kind: string };
+    const body = (await res.json()) as { request_id: string; kind: string; duplicate?: unknown };
+    return { request_id: body.request_id, kind: body.kind, ...(body.duplicate === true ? { duplicate: true } : {}) };
   }
 
   /**
@@ -554,7 +613,11 @@ export class ImferenceClient {
    */
   async status(requestId: string): Promise<StatusResult> {
     const res = await this.getWithRetry(this.url("/ondemand/status", { request_id: requestId }), this.headers(false));
-    if (res.status === 404) return { state: "pending" };
+    if (res.status === 404) {
+      // A recent API says where the job stands in the body.
+      const progress = parsePendingProgress(await res.json().catch(() => undefined));
+      return progress ? { state: "pending", progress } : { state: "pending" };
+    }
     if (res.status === 422) {
       const { message, code } = await this.parseErrorBody(res);
       return { state: "failed", error: message, code };

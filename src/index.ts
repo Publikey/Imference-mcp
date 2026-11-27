@@ -3,8 +3,11 @@
  * imference-mcp — MCP server (stdio) wrapping the Imference generation API.
  *
  * Environment:
- *   IMFERENCE_API_KEY              Bearer key for the credits rail (unset: the key of the
- *                                  Imference Desktop account, when Desktop lets agents use it)
+ *   IMFERENCE_API_KEY              Bearer key for the credits rail, read once at startup
+ *   IMFERENCE_API_KEY_FILE         path of a file holding that key, re-read before each call
+ *                                  (the key can be added after the server started). With
+ *                                  neither: the key of the Imference Desktop account, when
+ *                                  Desktop lets agents use it
  *   IMFERENCE_WALLET_PRIVATE_KEY   EVM private key (USDC on Base) for the x402 rail
  *   IMFERENCE_X402_MAX_USD         hard cap per x402 payment (default 10; enforced
  *                                  server-side, whatever the tool call asks for)
@@ -40,6 +43,20 @@ import {
   type MediaRow,
 } from "./client.js";
 import { loadCatalog, type Catalog } from "./catalog.js";
+import {
+  batchNote,
+  KEY_RESTART_HINT,
+  mediaSummary,
+  pendingFields,
+  pendingNote,
+  progressReporter,
+  readKeyFile,
+  reportPending,
+  SubmitOnce,
+  withHeartbeat,
+  type ProgressExtra,
+  type Submitted,
+} from "./cloud-wait.js";
 import { DesktopClient } from "./desktop.js";
 import { VERSION } from "./version.js";
 import { isRemoteUrl, localAvailability, planGenerate, runLocalGenerate } from "./generate.js";
@@ -87,54 +104,78 @@ const server = new McpServer({
 });
 
 // ---------------------------------------------------------------------------
-// The credits key: IMFERENCE_API_KEY, else Imference Desktop's Imference
-// key — asked from Desktop before each tool call (cached a few seconds), so a
-// key added in Desktop, or the permission turned off, applies at once.
+// The credits key: IMFERENCE_API_KEY (read at startup), else the file named
+// by IMFERENCE_API_KEY_FILE, else Imference Desktop's Imference key. The file
+// is read before each tool call and Desktop asked (cached a few seconds), so a
+// key added after the server started, or Desktop's permission turned off,
+// applies at once.
 // ---------------------------------------------------------------------------
 
 const ENV_API_KEY = process.env.IMFERENCE_API_KEY || undefined;
-let keySource: "env" | "desktop" | "none" = ENV_API_KEY ? "env" : "none";
+const API_KEY_FILE = process.env.IMFERENCE_API_KEY_FILE || undefined;
+let keySource: "env" | "file" | "desktop" | "none" = ENV_API_KEY ? "env" : "none";
 let keySyncedAt = 0;
 let keySync: Promise<void> | undefined;
 const KEY_SYNC_MS = 5000;
 
-/** Parallel tool calls share one lookup (and all wait for it). */
-function syncDesktopKey(): Promise<void> {
-  if (ENV_API_KEY) return Promise.resolve();
+/** Parallel tool calls share one Desktop lookup (and all wait for it). */
+async function syncKey(): Promise<void> {
+  if (ENV_API_KEY) return;
+  // The file is read on every call (it is cheap): a key written to it works
+  // on the very next call.
+  if (API_KEY_FILE) {
+    const key = await readKeyFile(API_KEY_FILE);
+    if (key) {
+      client.setApiKey(key);
+      keySource = "file";
+      return;
+    }
+  }
   if (keySync && Date.now() - keySyncedAt < KEY_SYNC_MS) return keySync;
   keySyncedAt = Date.now();
-  keySync = lookupDesktopKey().catch(() => {
-    client.setApiKey(undefined);
+  keySync = lookupKey().catch(() => {
+    client.setApiKey(undefined, noKeyHint());
     keySource = "none";
   });
   return keySync;
 }
 
-async function lookupDesktopKey(): Promise<void> {
+/** Why no key was found, in terms of how this server was configured. */
+function noKeyHint(desktopHint?: string): string {
+  const own = API_KEY_FILE
+    ? `IMFERENCE_API_KEY_FILE is set to '${API_KEY_FILE}' but that file is missing or empty: ` +
+      "write the key in it (no restart needed, it is re-read on every call)."
+    : KEY_RESTART_HINT;
+  return desktopHint ? `${own} ${desktopHint}` : own;
+}
+
+async function lookupKey(): Promise<void> {
   const ep = await desktop.endpoint();
   if ("error" in ep) {
-    client.setApiKey(undefined);
+    client.setApiKey(undefined, noKeyHint());
     keySource = "none";
     return;
   }
   const c = await desktop.cloudCredentials(ep);
   client.setApiKey(
     c.api_key,
-    c.code === "not_allowed"
-      ? "Or let this server use Imference Desktop's Imference key: in Imference Desktop, turn on Settings › AI agents › " +
-          "Let AI agents spend my credits (the user must do it)."
-      : c.code === "no_api_key"
-        ? "Imference Desktop has no Imference key yet: the user can buy credits in it (Settings › Credits & key)."
-        : undefined,
+    noKeyHint(
+      c.code === "not_allowed"
+        ? "Or let this server use Imference Desktop's Imference key: in Imference Desktop, turn on Settings › AI agents › " +
+            "Let AI agents spend my credits (the user must do it)."
+        : c.code === "no_api_key"
+          ? "Imference Desktop has no Imference key yet: the user can buy credits in it (Settings › Credits & key)."
+          : undefined,
+    ),
   );
   keySource = c.api_key ? "desktop" : "none";
 }
 
-/** server.registerTool, refreshing the Desktop key before each call. */
+/** server.registerTool, refreshing the key (file / Desktop) before each call. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const registerTool = ((name: string, config: any, cb: (...a: any[]) => any) =>
   server.registerTool(name, config, async (...a: unknown[]) => {
-    await syncDesktopKey();
+    await syncKey();
     return cb(...a);
   })) as typeof server.registerTool;
 
@@ -145,16 +186,8 @@ async function localModels() {
   return localAvailability(await desktop.generationInfo(probe.endpoint));
 }
 
-function mediaSummary(m: MediaRow) {
-  return {
-    request_id: m.RequestID,
-    kind: m.Kind,
-    url: m.URL,
-    format: m.Format,
-    seed: m.Seed,
-    timestamp: m.Timestamp,
-  };
-}
+/** generate calls already submitted by this process, by client_request_id. */
+const submitted = new SubmitOnce();
 
 /**
  * Best-effort inline preview of a finished image so the agent can SEE the
@@ -429,8 +462,12 @@ registerTool(
       "with raw dimensions. Payment: " +
       "either the credits rail (Imference key balance) or the x402 rail (pay-per-generation in USDC " +
       "on Base, signed with the configured wallet); defaults to credits when an Imference key is set, " +
-      "else x402 when a wallet is set. Returns the media URL when done; if the generation is " +
-      "still running after wait_seconds, returns the request_id so you can poll with check_status. " +
+      "else x402 when a wallet is set. Returns the media URL when done (`urls` lists every output " +
+      "of a batch); if the generation is still running after wait_seconds, returns status 'pending' " +
+      "with the request_id, where it stands in the queue when known, and the check_status call to make. " +
+      "A pending generation is already paid: never call generate again for it. To make a retry safe " +
+      "(your call timed out and you don't know if it went through), pass the same client_request_id " +
+      "both times: the second call returns the first generation instead of paying for a new one. " +
       "run_on 'auto' (default) generates locally when Imference Desktop is running and has the model " +
       "downloaded (list_models shows `local`), else in the cloud; a local failure is reported, never " +
       "silently retried as a paid cloud run. The result's `ran` says where it ran: always tell the " +
@@ -488,8 +525,7 @@ registerTool(
         .optional()
         .describe(
           "Number of images to generate in one request (default 1, max 4). Each image is " +
-            "billed. Note: the status result carries the first image only — fetch the rest " +
-            "with list_media.",
+            "billed. The result lists every image in `urls` (`url` is the first one, the only one embedded).",
         ),
       scheduler: z.string().optional().describe("Sampler/scheduler (model default if omitted)"),
       img_url: z
@@ -527,6 +563,26 @@ registerTool(
             "the knob exists. Billed proportionally to the model's default duration (a 10s clip " +
             "on a 5s-default model costs ×2).",
         ),
+      label: z
+        .string()
+        .max(64)
+        .optional()
+        .describe(
+          "Your own short name for this generation (e.g. 'hero-v2'), max 64 characters. Returned by " +
+            "check_status and list_history, so parallel generations can be told apart. Stored by " +
+            "Imference (the prompt never is): don't put anything private in it.",
+        ),
+      client_request_id: z
+        .string()
+        .max(64)
+        .regex(/^[A-Za-z0-9._:-]+$/)
+        .optional()
+        .describe(
+          "Idempotency key you choose (letters, digits, - _ . :), unique per generation. Calling " +
+            "generate again with the same value returns the generation it already started (pending or " +
+            "done) and charges nothing. Use it whenever a call might be retried; use a NEW value to " +
+            "really generate again.",
+        ),
       wait_seconds: z
         .number()
         .int()
@@ -535,7 +591,9 @@ registerTool(
         .optional()
         .describe(
           "How long to wait for completion before returning the request_id to poll with " +
-            "check_status (default 50 — MCP clients give up on a tool call after ~60s; 0 = return immediately)",
+            "check_status (default 50 — MCP clients give up on a tool call after ~60s; 0 = return " +
+            "immediately). Progress notifications are sent while waiting when the client asks for " +
+            "them, so a client that resets its timeout on progress can wait longer.",
         ),
       include_image: z
         .boolean()
@@ -546,14 +604,18 @@ registerTool(
         ),
     },
   },
-  async (args) => {
+  async (args, extra: ProgressExtra) => {
     const { wait_seconds, rail: requestedRail, include_image, run_on, ...rest } = args;
     const payload = rest as GeneratePayload;
+    const progress = progressReporter(extra);
     try {
       payload.model = payload.model || DEFAULT_MODEL || "";
+      if (payload.label !== undefined) payload.label = payload.label.trim() || undefined;
       // An explicit rail asks for the cloud.
       const plan = await planGenerate(toolsCtx, run_on ?? (requestedRail ? "cloud" : "auto"), payload, payload.model || undefined);
-      if (plan.where === "local") return await runLocalGenerate(toolsCtx, plan, { include_image, wait_seconds });
+      if (plan.where === "local") {
+        return await runLocalGenerate({ ...toolsCtx, progress }, plan, { include_image, wait_seconds });
+      }
       const routeNote = plan.note;
       if (payload.img_url && !isRemoteUrl(payload.img_url)) {
         return fail(
@@ -573,65 +635,75 @@ registerTool(
       }
       const rail = resolveRail(requestedRail);
 
-      let request_id: string;
-      let kind: string;
-      let payment: unknown;
-      if (rail === "x402") {
-        // Resolve the catalog price of THIS request — im_cost scaled by the
-        // chosen format, clip duration and batch size, the same formula the
-        // API prices the 402 challenge with — so the spending guards run
-        // against the real amount and the wallet signs for exactly that.
-        // An unknown model or format fails here, before any payment.
-        const [models, allFormats] = await Promise.all([client.listModels(), client.listFormats()]);
-        const model = models.find((m) => m.model_code === payload.model);
-        if (!model) {
-          return fail(
-            new ImferenceError(
-              `Unknown model '${payload.model}'. Use list_models to see valid model codes.`,
-            ),
-          );
-        }
-        const formats = allFormats.filter((f) => f.model_code === payload.model);
-        const format = resolveFormat(formats, payload.format_code);
-        if (payload.format_code && format?.format_code.toLowerCase() !== payload.format_code.trim().toLowerCase()) {
-          return fail(
-            new ImferenceError(
+      const submit = async (): Promise<Submitted> => {
+        if (rail === "x402") {
+          // Resolve the catalog price of THIS request — im_cost scaled by the
+          // chosen format, clip duration and batch size, the same formula the
+          // API prices the 402 challenge with — so the spending guards run
+          // against the real amount and the wallet signs for exactly that.
+          // An unknown model or format fails here, before any payment.
+          const [models, allFormats] = await Promise.all([client.listModels(), client.listFormats()]);
+          const model = models.find((m) => m.model_code === payload.model);
+          if (!model) {
+            throw new ImferenceError(`Unknown model '${payload.model}'. Use list_models to see valid model codes.`);
+          }
+          const formats = allFormats.filter((f) => f.model_code === payload.model);
+          const format = resolveFormat(formats, payload.format_code);
+          if (payload.format_code && format?.format_code.toLowerCase() !== payload.format_code.trim().toLowerCase()) {
+            throw new ImferenceError(
               `Unknown format_code '${payload.format_code}' for ${payload.model}. ` +
                 "Use list_formats to see its valid format codes.",
-            ),
-          );
+            );
+          }
+          return client.generateX402(payload, computeCreditCost(model, format, payload));
         }
-        const res = await client.generateX402(payload, computeCreditCost(model, format, payload));
-        request_id = res.request_id;
-        kind = res.kind;
-        payment = res.payment;
-      } else {
-        const res = await client.generate(payload);
-        request_id = res.request_id;
-        kind = res.kind;
-      }
+        return client.generate(payload);
+      };
+      // A repeat of a call this process already submitted (same
+      // client_request_id) picks that request up: nothing is sent or paid again.
+      const sent = await submitted.run(payload.client_request_id, submit);
+      const { request_id, kind, payment } = sent;
+      const repeated = sent.reused || sent.duplicate === true;
+      const repeatNote = repeated
+        ? `client_request_id '${payload.client_request_id}' was already used: this is the generation it started, nothing new was charged.`
+        : undefined;
+      const notes = (...parts: (string | undefined)[]) => parts.filter(Boolean).join(" ") || undefined;
 
       const waitMs = (wait_seconds ?? LOCAL_WAIT_DEFAULT_S) * 1000;
       // Shown in Imference Desktop too (Activity, then the gallery) when it runs.
-      await reportCloudStart(desktop, request_id, payload.prompt, payload.model);
-      const status = await waitForStatus(client, request_id, waitMs);
+      if (!repeated) await reportCloudStart(desktop, request_id, payload.prompt, payload.model);
+      // A repeat is probed at once: it may have finished long ago.
+      let status = repeated ? await client.status(request_id) : undefined;
+      if (!status || status.state === "pending") {
+        const waited = await waitForStatus(client, request_id, waitMs, {
+          onPending: (ms, p) => reportPending(progress, ms, p),
+        });
+        if (waited.state !== "pending" || waited.progress || !status) status = waited;
+      }
       if (status.state === "failed") {
         await reportCloudEnd(desktop, request_id, "error", status.error);
-        return fail(new ImferenceError(status.error, undefined, status.code));
+        // A failed generation was refunded; its client_request_id stays tied to it.
+        const again = repeated
+          ? ` (client_request_id '${payload.client_request_id}' is the id of that failed generation: use a new one to try again)`
+          : "";
+        return fail(new ImferenceError(status.error + again, undefined, status.code));
       }
       if (status.state === "done") {
         await reportCloudEnd(desktop, request_id, "done");
         const preview = include_image === false ? [] : await imagePreview(status.media);
+        const summary = mediaSummary(status.media);
         return ok(
           {
             status: "done",
             ran: "cloud",
             where: "the Imference cloud (paid)",
-            note: routeNote,
+            note: notes(routeNote, repeatNote, batchNote(summary)),
+            duplicate: repeated || undefined,
             rail,
             payment,
             loras: payload.loras,
-            ...mediaSummary(status.media),
+            label: payload.label,
+            ...summary,
           },
           preview,
         );
@@ -644,11 +716,11 @@ registerTool(
         ran: "cloud",
         rail,
         payment,
+        duplicate: repeated || undefined,
         loras: payload.loras,
-        note:
-          (routeNote ? `${routeNote} ` : "") +
-          `Generation still running after ${waitMs / 1000}s. ` +
-          `Poll it with the check_status tool (request_id: ${request_id}).`,
+        label: payload.label,
+        ...pendingFields(request_id, status.progress),
+        note: notes(routeNote, repeatNote, pendingNote(request_id, waitMs / 1000, status.progress)),
       });
     } catch (e) {
       return fail(e);
@@ -662,9 +734,12 @@ registerTool(
     title: "Check a generation or tool request",
     description:
       "Check the status of a previously submitted generation or editing-tool run. Returns " +
-      "the media URL (tools: every output, plus the text of describe_image) when done, 'pending' " +
-      "while still running, or the failure reason. A local run (request_id local_…, still running " +
-      "in Imference Desktop) is waited for up to wait_seconds, then its file path is returned.",
+      "the media URL (`urls`: every output of a batch; tools: every output, plus the text of " +
+      "describe_image) when done, the failure reason, or 'pending' while still running — then with " +
+      "where it stands when known (state queued/running, queue_position, eta_seconds) and " +
+      "retry_after_seconds, the delay to wait before asking again. Pass wait_seconds to let this " +
+      "call wait for the result instead of polling yourself. A local run (request_id local_…, still " +
+      "running in Imference Desktop) is waited for up to wait_seconds, then its file path is returned.",
     inputSchema: {
       request_id: z.string().describe("The request_id returned by generate or an editing tool"),
       wait_seconds: z
@@ -673,33 +748,68 @@ registerTool(
         .min(0)
         .max(600)
         .optional()
-        .describe("Local runs (local_…): how long to wait for the end (default 50)"),
+        .describe(
+          "How long to wait for the end before answering 'pending'. Cloud requests: default 0 " +
+            "(answer at once); 50 is a good value. Local runs (local_…): default 50.",
+        ),
       include_image: z
         .boolean()
         .optional()
         .describe("Embed the finished image in the result (default true; images ≤ 3MB only)"),
     },
   },
-  async ({ request_id, include_image, wait_seconds }) => {
+  async ({ request_id, include_image, wait_seconds }, extra: ProgressExtra) => {
     try {
+      const progress = progressReporter(extra);
       if (isLocalRequestId(request_id)) {
-        return await checkLocal(request_id, (wait_seconds ?? LOCAL_WAIT_DEFAULT_S) * 1000);
+        return await withHeartbeat(progress, "running in Imference Desktop", () =>
+          checkLocal(request_id, (wait_seconds ?? LOCAL_WAIT_DEFAULT_S) * 1000),
+        );
       }
-      const status = await client.status(request_id);
+      let status = await client.status(request_id);
+      if (status.state === "pending" && wait_seconds) {
+        reportPending(progress, 0, status.progress);
+        const waited = await waitForStatus(client, request_id, wait_seconds * 1000, {
+          onPending: (ms, p) => reportPending(progress, ms, p),
+        });
+        if (waited.state !== "pending" || waited.progress) status = waited;
+      }
       if (status.state !== "pending") {
         await reportCloudEnd(desktop, request_id, status.state === "done" ? "done" : "error", status.state === "failed" ? status.error : undefined);
       }
       if (status.state === "done") {
         if (isToolMedia(status.media)) {
+          // Several outputs: an editing tool, or a batch generation (the API
+          // gives both the same shape). Every URL is listed either way.
           const summary = summarizeToolMedia(status.media);
+          const urls = summary.outputs.map((o) => o.url).filter((u): u is string => !!u);
+          const { model, format_code, label } = mediaSummary(status.media);
           const preview = include_image === false ? [] : await previewOutputs(client, summary.outputs);
-          return ok({ status: "done", ...summary }, preview);
+          return ok(
+            {
+              status: "done",
+              ...summary,
+              url: urls[0],
+              urls,
+              model,
+              format_code,
+              label,
+              note: summary.tool_id ? undefined : batchNote({ urls }),
+            },
+            preview,
+          );
         }
         const preview = include_image === false ? [] : await imagePreview(status.media);
-        return ok({ status: "done", ...mediaSummary(status.media) }, preview);
+        const summary = mediaSummary(status.media);
+        return ok({ status: "done", ...summary, note: batchNote(summary) }, preview);
       }
       if (status.state === "failed") return fail(new ImferenceError(status.error, undefined, status.code));
-      return ok({ status: "pending", request_id });
+      return ok({
+        status: "pending",
+        request_id,
+        ...pendingFields(request_id, status.progress),
+        note: pendingNote(request_id, wait_seconds || undefined, status.progress),
+      });
     } catch (e) {
       return fail(e);
     }
@@ -773,7 +883,8 @@ registerTool(
   {
     title: "Show configured payment rails",
     description:
-      "Show which payment rails this server can use: credits (an Imference key, IMFERENCE_API_KEY) and/or x402 " +
+      "Show which payment rails this server can use: credits (an Imference key: IMFERENCE_API_KEY, or the file " +
+      "named by IMFERENCE_API_KEY_FILE) and/or x402 " +
       "(wallet paying USDC on Base), plus the spending caps and what has been spent so far. " +
       "Returns the wallet's public address when configured — fund it with USDC on Base mainnet " +
       "to enable x402 payments. Never exposes key material.",
@@ -786,7 +897,9 @@ registerTool(
       credits_rail: client.hasApiKey
         ? keySource === "desktop"
           ? "configured (Imference Desktop's Imference key — allowed in Desktop's Settings › AI agents)"
-          : "configured (IMFERENCE_API_KEY set)"
+          : keySource === "file"
+            ? "configured (key read from IMFERENCE_API_KEY_FILE)"
+            : "configured (IMFERENCE_API_KEY set)"
         : "not configured" + (client.missingKeyHint ? ` — ${client.missingKeyHint}` : ""),
       x402_rail: client.hasWallet
         ? {
@@ -853,8 +966,9 @@ registerTool(
     description:
       "List past calls (generations and editing tools), newest first, for the Imference key (credits " +
       "rail) or the configured wallet (x402 rail, signed in automatically, no payment). Each call " +
-      "has its status, rail, kind, credits charged and its outputs. Prompts and settings are never " +
-      "stored, so they are not listed. Output URLs are given for 24 h: pass one to download_media " +
+      "has its status, rail, kind, credits charged and its outputs, and for a generation its " +
+      "model_code, format_code and the label passed to generate (pass a label to tell parallel " +
+      "generations apart). Prompts and other settings are never stored, so they are not listed. Output URLs are given for 24 h: pass one to download_media " +
       "to fetch the file again; after that the call shows expired: true and no URL.",
     inputSchema: {
       rail: z
@@ -932,7 +1046,8 @@ function registerEditingTools(catalog: Catalog): void {
     registerTool(
       def.name,
       { title: def.title, description: def.description, inputSchema: def.inputSchema },
-      async (args: unknown) => runEditTool(toolsCtx, def, (args ?? {}) as Record<string, unknown>),
+      async (args: unknown, extra: ProgressExtra) =>
+        runEditTool({ ...toolsCtx, progress: progressReporter(extra) }, def, (args ?? {}) as Record<string, unknown>),
     );
   }
 }

@@ -21,6 +21,7 @@ import {
   type ImferenceClient,
   type MediaRow,
   type PaymentReceipt,
+  type PendingProgress,
   type StatusResult,
   type ToolRequestBody,
 } from "./client.js";
@@ -41,6 +42,7 @@ import {
   type DesktopProbe,
   type DesktopRunResult,
 } from "./desktop.js";
+import { pendingFields, pendingNote, reportPending, withHeartbeat, type ProgressFn } from "./cloud-wait.js";
 import { LOCAL_WAIT_DEFAULT_S, park, pendingResult, within } from "./local-jobs.js";
 import {
   fail,
@@ -68,7 +70,7 @@ export function resolveRail(client: ImferenceClient, requested?: Rail): Rail {
   if (requested === "credits") {
     if (!client.hasApiKey) {
       throw new ImferenceError(
-        "rail 'credits' requested but IMFERENCE_API_KEY is not set. " +
+        "rail 'credits' requested but no Imference key was found (IMFERENCE_API_KEY is not set). " +
           (client.hasWallet
             ? "Either set an Imference key (IMFERENCE_API_KEY; buy credits by card or crypto at https://imference.com/payments) or use rail 'x402'."
             : "Set IMFERENCE_API_KEY to an Imference key. Get credits at https://imference.com/payments (lost your key? https://imference.com/key).") +
@@ -89,7 +91,8 @@ export function resolveRail(client: ImferenceClient, requested?: Rail): Rail {
   if (client.hasApiKey) return "credits";
   if (client.hasWallet) return "x402";
   throw new ImferenceError(
-    "No payment method configured. Set IMFERENCE_API_KEY (credits rail) and/or " +
+    "No payment method configured: no Imference key was found and no wallet is set. " +
+      "Set IMFERENCE_API_KEY (credits rail) and/or " +
       "IMFERENCE_WALLET_PRIVATE_KEY (x402 rail, USDC on Base)." +
       (client.missingKeyHint ? ` ${client.missingKeyHint}` : ""),
   );
@@ -100,6 +103,8 @@ export interface PollOptions {
   initialMs?: number;
   /** Delay ceiling (default 10 000 ms). */
   maxMs?: number;
+  /** Called after each probe that found the request still pending. */
+  onPending?: (elapsedMs: number, progress?: PendingProgress) => void;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -114,16 +119,20 @@ export async function waitForStatus(
   waitMs: number,
   opts: PollOptions = {},
 ): Promise<StatusResult> {
-  const deadline = Date.now() + waitMs;
+  const started = Date.now();
+  const deadline = started + waitMs;
   let delay = opts.initialMs ?? 2000;
   const maxDelay = opts.maxMs ?? 10_000;
+  let last: StatusResult = { state: "pending" };
   while (Date.now() < deadline) {
     await sleep(Math.min(delay, Math.max(0, deadline - Date.now())));
     delay = Math.min(delay * 1.5, maxDelay);
-    const status = await client.status(requestId);
-    if (status.state !== "pending") return status;
+    last = await client.status(requestId);
+    if (last.state !== "pending") return last;
+    opts.onPending?.(Date.now() - started, last.progress);
   }
-  return { state: "pending" };
+  // The last probe's progress (queue position, estimate) goes with it.
+  return last;
 }
 
 // ---------------------------------------------------------------------------
@@ -722,6 +731,8 @@ export interface ToolsContext {
   poll?: PollOptions;
   /** Base for relative input paths (default process.cwd()). */
   cwd?: string;
+  /** MCP progress notifications of the current call (the client asked for them). */
+  progress?: ProgressFn;
 }
 
 /** Local error codes after which the cloud can still succeed (docs/tools.md). */
@@ -937,7 +948,9 @@ async function runLocal(
   // within the wait throws (runEditTool may retry it in the cloud).
   const work = (async () => localResult(ctx, tool, params, control, await ctx.desktop.run(endpoint, tool.id, inputsPayload(prepared), params)))();
   const waitS = control.wait_seconds ?? LOCAL_WAIT_DEFAULT_S;
-  const done = await within(work, waitS * 1000);
+  const done = await withHeartbeat(ctx.progress, `${tool.mcp_name} running in Imference Desktop`, () =>
+    within(work, waitS * 1000),
+  );
   if (done) return done.value;
   const outcome = work.catch((e) => {
     throw e instanceof DesktopError ? new ToolRunError(e.code, `local run failed: ${e.message}`) : e;
@@ -1047,7 +1060,10 @@ async function runCloud(
   };
 
   const waitMs = (control.wait_seconds ?? LOCAL_WAIT_DEFAULT_S) * 1000;
-  const status = await waitForStatus(ctx.client, request_id, waitMs, ctx.poll);
+  const status = await waitForStatus(ctx.client, request_id, waitMs, {
+    ...ctx.poll,
+    onPending: (ms, p) => reportPending(ctx.progress, ms, p),
+  });
   if (status.state === "failed") {
     const prefix = routing.note ? `${routing.note}; then the cloud run failed: ` : "";
     throw new ImferenceError(prefix + status.error, 422, status.code);
@@ -1062,9 +1078,8 @@ async function runCloud(
       status: "pending",
       request_id,
       ...base,
-      note:
-        (routing.note ? `${routing.note} ` : "") +
-        `Still running after ${waitMs / 1000}s. Poll it with the check_status tool (request_id: ${request_id}).`,
+      ...pendingFields(request_id, status.progress),
+      note: (routing.note ? `${routing.note} ` : "") + pendingNote(request_id, waitMs / 1000, status.progress),
     }),
   );
 }

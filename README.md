@@ -91,11 +91,11 @@ recommended quality tags, pick a banner format, generate, and show the result.
 | `list_formats` | Predefined output formats per model (`square`, `portrait`, `landscape-wide`, …) | – |
 | `list_loras` | Curated LoRAs: category, compatible families, weight bounds, trigger words | – |
 | `generate` | Generate and wait — locally in Imference Desktop (free) or in the cloud; embeds the finished image in the result | Imference key or wallet (cloud), Imference Desktop (local) |
-| `check_status` | Poll a still-running generation | – |
+| `check_status` | Poll a still-running generation, or wait for it (`wait_seconds`): queue position and estimate while pending, every URL when done | – |
 | `download_media` | Save an image or video to a local file | – |
 | `get_balance` | Remaining credits of the Imference key | Imference key |
 | `list_media` | Previously generated media, newest first | Imference key |
-| `list_history` | Past calls (status, rail, credits, outputs), newest first; output URLs for 24 h, to re-download with `download_media`. Prompts and settings are never stored | Imference key or wallet (signed in, no payment) |
+| `list_history` | Past calls (status, rail, credits, outputs, and a generation's `model_code`, `format_code` and `label`), newest first; output URLs for 24 h, to re-download with `download_media`. Prompts and other settings are never stored | Imference key or wallet (signed in, no payment) |
 | `wallet_balance` | USDC balance of the configured wallet (read-only) | wallet |
 | `payment_config` | Which rails are configured, caps, session spend | – |
 | `list_tools` | Editing tools with prices, cloud/local availability, and whether Imference Desktop is running | – |
@@ -233,6 +233,7 @@ guard runs **before** any signing or network call:
 | Variable | Required | Purpose |
 |---|---|---|
 | `IMFERENCE_API_KEY` | credits rail | Your Imference key (buy credits by card or crypto at imference.com/payments; lost it? imference.com/key) |
+| `IMFERENCE_API_KEY_FILE` | – | Path of a file holding the Imference key (its first non-empty line). Read before every call, so the key can be written after the server started, and it stays out of the host's config. Used when `IMFERENCE_API_KEY` is not set |
 | `IMFERENCE_WALLET_PRIVATE_KEY` | x402 rail | 0x-prefixed EVM private key holding USDC on Base mainnet |
 | `IMFERENCE_DEFAULT_MODEL` | – | Model used when `generate` is called without one — makes the bot's model choice deterministic |
 | `IMFERENCE_DEFAULT_EDIT_MODEL` | – | Model used when `edit_with_instructions` is called without one (default `qwen-image-edit-2511`) |
@@ -247,6 +248,10 @@ guard runs **before** any signing or network call:
 At least one of the two credentials is needed to generate or to run an editing
 tool in the cloud. The catalog tools, `check_status` and local editing-tool runs
 (Imference Desktop) work without any credential.
+
+`IMFERENCE_API_KEY` is read once, when the server starts: a key added to the
+host's config afterwards needs a restart of the MCP server. To set the server
+up before the key exists, use `IMFERENCE_API_KEY_FILE` instead.
 
 ## How `generate` works
 
@@ -285,8 +290,37 @@ The result has `ran: "local"`, `outputs[].path` (the file in the gallery),
    take longer — if still running, the tool returns a `request_id` to poll
    with `check_status`.
 4. Returns the media URL, and embeds the image (≤ 3 MB) in the result so the
-   agent can see it. `download_media` saves it locally — generated URLs live
-   on ephemeral storage, so download what you want to keep.
+   agent can see it. With `batch_nbr` > 1, `urls` lists every image (`url` is
+   the first, the one embedded). `download_media` saves it locally — generated
+   URLs live on ephemeral storage, so download what you want to keep.
+
+### Long generations
+
+A generation still running after `wait_seconds` comes back as
+`status: "pending"`. It is already paid: calling `generate` again would start
+and bill a second one. The result says what to do instead:
+
+- `state` (`queued` / `running`), `queue_position` (requests ahead on the same
+  queue) and `eta_seconds` (an estimate from the model's recent generations),
+  when the API reports them;
+- `retry_after_seconds`, the delay before asking again, and `next`, the
+  `check_status` call to make. `check_status` with `wait_seconds` waits for
+  the result itself, so the agent needs no polling loop.
+
+While a call waits, the server sends MCP progress notifications
+(`notifications/progress`) if the client passed a `progressToken`. A client
+that resets its request timeout on progress can then use a longer
+`wait_seconds` (up to 600).
+
+Two optional `generate` arguments make parallel and retried calls safe:
+
+- `label`: your own short name for the generation, returned by `check_status`
+  and `list_history`. It is stored by Imference; the prompt never is.
+- `client_request_id`: an idempotency key. If a call may have been lost (the
+  client timed out, the connection dropped), call `generate` again with the
+  same value: it returns the generation already started and charges nothing.
+  The server remembers the ids it submitted, and the API does the same for
+  the credits rail across restarts. Use a new value to generate again.
 
 ### LoRAs
 

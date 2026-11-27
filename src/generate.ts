@@ -20,6 +20,7 @@ import {
   type DesktopGenerateBody,
   type DesktopGenerationInfo,
 } from "./desktop.js";
+import { withHeartbeat } from "./cloud-wait.js";
 import { LOCAL_WAIT_DEFAULT_S, park, pendingResult, within } from "./local-jobs.js";
 import { ok, ToolRunError, type ToolResult } from "./results.js";
 import { previewOutputs, resolveLocalPath, type OutputSummary, type RunOn, type ToolsContext } from "./tools.js";
@@ -177,10 +178,12 @@ export async function runLocalGenerate(
     );
   })();
   const waitS = opts.wait_seconds ?? LOCAL_WAIT_DEFAULT_S;
-  const done = await within(work, waitS * 1000);
-  if (done) return done.value;
   const name = plan.modelName || plan.body.model;
   const what = `generation${name ? ` with ${name}` : ""}`;
+  const done = await withHeartbeat(ctx.progress, `${what} running in Imference Desktop`, () =>
+    within(work, waitS * 1000),
+  );
+  if (done) return done.value;
   return pendingResult(park(work, what), what, waitS, { model: plan.body.model, model_name: plan.modelName });
 }
 
