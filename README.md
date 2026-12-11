@@ -1,7 +1,13 @@
 # imference-mcp
 
+[![npm](https://img.shields.io/npm/v/imference-mcp?color=f59e0b)](https://www.npmjs.com/package/imference-mcp)
+[![npm downloads](https://img.shields.io/npm/dm/imference-mcp?color=22c55e)](https://www.npmjs.com/package/imference-mcp)
+[![License](https://img.shields.io/github/license/Publikey/Imference-mcp)](LICENSE)
+
 MCP server for [Imference](https://imference.com) — AI image & video generation
-for agents. 45+ image models and 3 video models behind four tools an LLM can
+for agents. It gives Claude Code, Claude Desktop, Cursor and any other MCP
+client 90+ image models and 3 video models (SDXL, Illustrious, Pony, FLUX,
+Z-Image, Krea 2, Qwen-Image, Anima, Wan, MiniMax H3 and more) that an LLM can
 drive end-to-end: browse the catalog, learn how to prompt each model, generate,
 and see the result. Plus a set of editing tools (remove background, upscale,
 describe, outpaint, crop, video trim…) that run in the cloud or locally, for
@@ -36,7 +42,7 @@ With Claude Code:
 claude mcp add imference -e IMFERENCE_API_KEY=your-imference-key -- npx -y imference-mcp
 ```
 
-Or in a `mcpServers` config (Claude Desktop, etc.):
+Or in a `mcpServers` config (Claude Desktop, Cursor's `~/.cursor/mcp.json`, etc.):
 
 ```json
 {
@@ -301,7 +307,7 @@ use one only when the user asks for it (or for a style/effect only a LoRA
 provides), and otherwise to suggest it rather than add it. `get_model` only
 flags whether a model accepts LoRAs; it doesn't list them.
 
-Full API reference: [imference.com/docs](https://imference.com/docs).
+API schema: [imference.com/openapi.json](https://imference.com/openapi.json). Product page: [imference.com/mcp](https://imference.com/mcp).
 
 ## Development
 
