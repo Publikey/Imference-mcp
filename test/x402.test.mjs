@@ -43,6 +43,18 @@ before(async () => {
       const sig = req.headers["payment-signature"];
       const v1 = req.headers["x-payment"];
       calls.push({ path, payment: sig ? "v2" : v1 ? "v1" : "none", signature: sig ? unb64(sig) : undefined });
+      if (behaviour.free) {
+        // An unpaid endpoint (credits rail) answering 200.
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(behaviour.free));
+        return;
+      }
+      if (behaviour.redirect && (sig || v1) && path !== "/moved") {
+        // Same-origin 307 answering the paid request.
+        res.writeHead(307, { Location: "/moved" });
+        res.end();
+        return;
+      }
       if (!sig && !v1) {
         // Both challenges, like the API: v2 in the header, v1 as the body.
         res.writeHead(402, {
@@ -67,6 +79,12 @@ before(async () => {
           "PAYMENT-RESPONSE": b64({ success: true, transaction: "0xabc", network: "eip155:8453", payer: PAYER }),
         });
         res.end(JSON.stringify(behaviour.body ?? { request_id: "r1", kind: "image" }));
+        return;
+      }
+      if (behaviour.paidBody) {
+        // A 200 whose body is not a result, without a settlement header.
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(behaviour.paidBody));
         return;
       }
       // Settlement refused: the API answers 402 again.
@@ -140,4 +158,73 @@ test("a refused settlement is an error, never a result, and is not counted as sp
     (e) => e instanceof ImferenceError && e.status === 402,
   );
   assert.equal(client.sessionSpentUsd, 0);
+});
+
+// Hardening from the Optitransfer x402-conformance client run.
+
+test("a 200 whose body is an x402 offer is an error, not a result, and is not counted as spent", async () => {
+  behaviour.settle = false;
+  behaviour.paidBody = { x402Version: 2, error: "Payment required", accepts: [offer()] };
+  const client = makeClient();
+  await assert.rejects(
+    () => client.generateX402({ model: "flux", prompt: "x" }, 50),
+    (e) => e instanceof ImferenceError && e.status === 402 && e.code === "payment_required",
+  );
+  assert.equal(client.sessionSpentUsd, 0);
+});
+
+test("a 200 whose body is a 'Payment required' error is an error on the paid tool rail", async () => {
+  behaviour.settle = false;
+  behaviour.paidBody = { error: "Payment required" };
+  await assert.rejects(
+    () => makeClient().submitToolX402("upscale", { kind: "json", inputs: {}, params: {} }, 50),
+    (e) => e instanceof ImferenceError && e.code === "payment_required",
+  );
+});
+
+test("a 200 payment-required body is an error on the unpaid credits rail too", async () => {
+  behaviour.free = { x402Version: 2, accepts: [offer()] };
+  const client = new ImferenceClient({ baseUrl, apiKey: "k" });
+  await assert.rejects(
+    () => client.generate({ model: "flux", prompt: "x" }),
+    (e) => e instanceof ImferenceError && e.code === "payment_required",
+  );
+  behaviour.free = { error: "X-PAYMENT header is required" };
+  await assert.rejects(
+    () => client.submitTool("upscale", { kind: "json", inputs: {}, params: {} }),
+    (e) => e instanceof ImferenceError && e.code === "payment_required",
+  );
+});
+
+test("a normal 200 result still goes through on the credits rail", async () => {
+  behaviour.free = { request_id: "r9", kind: "image" };
+  const out = await new ImferenceClient({ baseUrl, apiKey: "k" }).generate({ model: "flux", prompt: "x" });
+  assert.equal(out.request_id, "r9");
+});
+
+test("a redirected paid request is an error: not followed, payment sent to one URL only", async () => {
+  behaviour.redirect = true;
+  const client = makeClient();
+  await assert.rejects(
+    () => client.generateX402({ model: "flux", prompt: "x" }, 50),
+    (e) => e instanceof ImferenceError && e.status === 307 && e.code === "payment_redirected",
+  );
+  // The unpaid probe, then one paid request; /moved never sees a payment.
+  assert.deepEqual(calls.map((c) => [c.path, c.payment]), [
+    ["/ondemand/generate", "none"],
+    ["/ondemand/generate", "v2"],
+  ]);
+  assert.equal(client.sessionSpentUsd, 0);
+});
+
+test("a redirected paid tool request (multipart) is not followed either", async () => {
+  behaviour.redirect = true;
+  const form = new FormData();
+  form.set("params", "{}");
+  await assert.rejects(
+    () => makeClient().submitToolX402("upscale", { kind: "multipart", form }, 50),
+    (e) => e instanceof ImferenceError && e.code === "payment_redirected",
+  );
+  assert.equal(calls.filter((c) => c.payment !== "none").length, 1);
+  assert.ok(calls.every((c) => c.path !== "/moved"));
 });

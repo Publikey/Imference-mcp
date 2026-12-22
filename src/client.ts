@@ -406,7 +406,7 @@ export class ImferenceClient {
       // guards just authorized (a video or a large batch can cost more).
       spendControls: { maxAmountPerPayment: atomicToUsd(maxAtomic) },
     });
-    const pay = wrapFetchWithPayment(fetch, client);
+    const pay = wrapFetchWithPayment(noRedirectWithPayment, client);
     return (async (input: RequestInfo | URL, init?: RequestInit) => {
       try {
         return await pay(input, init);
@@ -426,6 +426,26 @@ export class ImferenceClient {
         throw new ImferenceError(`x402 payment request failed: ${why}`);
       }
     }) as typeof fetch;
+  }
+
+  /**
+   * Parse a 2xx JSON body as a result. A body that is an x402 payment-required
+   * object (an offer, or a "Payment required" error) is never a result: it is
+   * turned into an error, whatever the HTTP status says.
+   */
+  private async readResult<T>(res: Response): Promise<T> {
+    const body = (await res.json()) as unknown;
+    if (isPaymentRequiredBody(body)) {
+      const err = (body as { error?: unknown }).error;
+      throw new ImferenceError(
+        `The API answered HTTP ${res.status} with a payment-required body instead of a result` +
+          (typeof err === "string" && err ? ` (${err})` : "") +
+          ". Nothing was generated; treating it as a payment error.",
+        402,
+        "payment_required",
+      );
+    }
+    return body as T;
   }
 
   private receipt(res: Response): PaymentReceipt | undefined {
@@ -544,7 +564,7 @@ export class ImferenceClient {
       body: JSON.stringify(payload),
     });
     if (!res.ok) throw new ImferenceError(await this.parseError(res), res.status);
-    return (await res.json()) as { request_id: string; kind: string };
+    return await this.readResult<{ request_id: string; kind: string }>(res);
   }
 
   /**
@@ -590,8 +610,8 @@ export class ImferenceClient {
       body: JSON.stringify(payload),
     });
     if (!res.ok) throw new ImferenceError(await this.parseError(res), res.status);
+    const body = await this.readResult<{ request_id: string; kind: string }>(res);
     this.sessionSpentAtomic += priceAtomic;
-    const body = (await res.json()) as { request_id: string; kind: string };
     return { ...body, payment: this.receipt(res) };
   }
 
@@ -631,7 +651,7 @@ export class ImferenceClient {
       this.toolInit(body, this.headers(true)),
     );
     if (!res.ok) throw await this.apiError(res);
-    return (await res.json()) as ToolSubmitResponse;
+    return await this.readResult<ToolSubmitResponse>(res);
   }
 
   /**
@@ -652,8 +672,8 @@ export class ImferenceClient {
       this.toolInit(body, {}),
     );
     if (!res.ok) throw await this.apiError(res);
+    const out = await this.readResult<ToolSubmitResponse>(res);
     this.sessionSpentAtomic += priceAtomic;
-    const out = (await res.json()) as ToolSubmitResponse;
     return { ...out, payment: this.receipt(res) };
   }
 
@@ -740,6 +760,46 @@ export class ImferenceClient {
     const body = (await res.json()) as { data: MediaRow[] };
     return body.data ?? [];
   }
+}
+
+/**
+ * True when a response body is an x402 payment-required object rather than a
+ * result: an offer (x402Version + accepts), or a "Payment required" error.
+ */
+export function isPaymentRequiredBody(body: unknown): boolean {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const o = body as { x402Version?: unknown; accepts?: unknown; error?: unknown };
+  if (o.x402Version !== undefined && Array.isArray(o.accepts)) return true;
+  if (typeof o.error === "string" && /payment[ _-]?required|x-payment header is required/i.test(o.error)) {
+    return true;
+  }
+  return false;
+}
+
+const PAYMENT_HEADERS = ["payment-signature", "x-payment"];
+
+/**
+ * The fetch the x402 wrapper sends through. A request carrying a payment
+ * header is sent with redirect "manual": a signed payment goes to exactly one
+ * URL, and a 3xx answer to it is an error (never followed, payment never
+ * resent). Requests without a payment header are sent unchanged.
+ */
+async function noRedirectWithPayment(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const req = new Request(input, init);
+  if (!PAYMENT_HEADERS.some((h) => req.headers.has(h))) return fetch(req);
+  const res = await fetch(new Request(req, { redirect: "manual" }));
+  if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+    const to = res.headers.get("location");
+    await res.body?.cancel().catch(() => undefined);
+    throw new ImferenceError(
+      `The paid request to ${req.url} was answered with a redirect (HTTP ${res.status}` +
+        (to ? ` to ${to}` : "") +
+        "). The redirect was not followed and the payment signature was not sent again.",
+      res.status || undefined,
+      "payment_redirected",
+    );
+  }
+  return res;
 }
 
 /**
